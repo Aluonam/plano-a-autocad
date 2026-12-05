@@ -141,7 +141,7 @@
       <div class="grupo">
         <p class="explica oculto" id="ayFoto">Pon la hoja sobre una mesa de otro color, sin tu sombra ni reflejos, y acércate hasta que ocupe casi toda la foto. Repasa los muros con un trazo más grueso que el resto y dibuja las puertas como un hueco en el muro con su arco de apertura. La foto no sale de la tablet.</p>
         <label class="btn principal bloque">Hacer foto<input type="file" accept="image/*" capture="environment" id="foto" hidden></label>
-        <label class="btn bloque">Abrir imagen o escaneo<input type="file" accept="image/*" id="archivo" hidden></label>
+        <label class="btn bloque">Abrir imagen o escaneo<input type="file" accept="image/*,application/pdf,.pdf" id="archivo" hidden></label>
       </div>
     </div>
 
@@ -307,9 +307,34 @@ document.querySelectorAll('.info').forEach((b) => {
 });
 
 // --- 1. Foto --------------------------------------------------------------------
-function cargar(fichero) {
+// Un PDF de escáner (el de la impresora o el de una app de escanear) lleva dentro la página como imagen JPEG:
+// se saca la imagen más grande sin necesidad de un lector de PDF.
+async function imagenDePdf(fichero) {
+  const b = new Uint8Array(await fichero.arrayBuffer());
+  let texto = '';
+  for (let i = 0; i < b.length; i += 65536) texto += String.fromCharCode.apply(null, b.subarray(i, i + 65536));
+  let mejor = null;
+  const re = /stream\r?\n/g;
+  let m;
+  while ((m = re.exec(texto))) {
+    // Solo interesan los flujos que son una imagen JPEG (empiezan por FF D8).
+    const ini = m.index + m[0].length, fin = texto.indexOf('endstream', ini);
+    if (fin < 0) continue;
+    let f = fin; while (f > ini && !(b[f - 2] === 0xff && b[f - 1] === 0xd9)) f--;
+    if (b[ini] === 0xff && b[ini + 1] === 0xd8 && f > ini && (!mejor || f - ini > mejor[1] - mejor[0])) mejor = [ini, f];
+    re.lastIndex = fin + 9; // después de «endstream», que también contiene «stream»
+  }
+  return mejor ? new Blob([b.subarray(mejor[0], mejor[1])], { type: 'image/jpeg' }) : null;
+}
+async function cargar(fichero) {
   if (!fichero) return;
-  const url = URL.createObjectURL(fichero);
+  const esPdf = fichero.type === 'application/pdf' || /\.pdf$/i.test(fichero.name);
+  let datos = fichero;
+  if (esPdf) {
+    datos = await imagenDePdf(fichero);
+    if (!datos) { alert('Este PDF no lleva una página escaneada como imagen. Ábrelo y guárdalo como foto (JPG o PNG).'); return; }
+  }
+  const url = URL.createObjectURL(datos);
   const img = new Image();
   img.onload = () => {
     const k = Math.min(1, MAX_FOTO / Math.max(img.naturalWidth, img.naturalHeight));
@@ -321,7 +346,7 @@ function cargar(fichero) {
     const automatico = !base || /^(image|img|photo|foto|dsc|pxl|whatsapp|screenshot|captura|signal|wp)/i.test(base) ||
       /^[0-9a-f_-]{10,}$/i.test(base) || (base.match(/\d/g) || []).length > base.length / 2;
     $('nombre').value = automatico ? '' : base;
-    esquinasPorDefecto();
+    esquinasPorDefecto(esPdf ? 0 : 0.06);
     mostrar('p2');
     dibujarEsquinas();
   };
@@ -565,15 +590,73 @@ function enderezarLineas(canvas) {
   // Muestras de desplazamiento: cada punto de una línea larga debe ir a la recta media de su línea.
   const muestras = { v: [], h: [] };
   let lineas = 0, maximo = 0;
+  const candidatas = [];
   for (const o of ['v', 'h']) for (const c of cadenas[o]) {
     const eje = c[0].eje, cruz = c[0].cruz, pts = c.flatMap((t) => t.pts);
     const extension = pts[pts.length - 1][eje] - pts[0][eje];
     if (extension < 0.15 * (o === 'v' ? H : W)) continue;
-    const media = pts.reduce((s, p) => s + p[cruz], 0) / pts.length;
-    const desv = pts.map((p) => media - p[cruz]), peor = Math.max(...desv.map(Math.abs));
+    // Recta que mejor encaja (puede estar algo inclinada): solo se corrige la ondulación respecto a ella,
+    // no la inclinación, que desplazaría también las líneas vecinas que sí están bien.
+    let sa = 0, sc = 0, saa = 0, sac = 0;
+    for (const p of pts) { sa += p[eje]; sc += p[cruz]; saa += p[eje] * p[eje]; sac += p[eje] * p[cruz]; }
+    const n = pts.length, den = n * saa - sa * sa, pend = den ? (n * sac - sa * sc) / den : 0, base = (sc - pend * sa) / n;
+    const desv = pts.map((p) => base + pend * p[eje] - p[cruz]), peor = Math.max(...desv.map(Math.abs));
     if (peor > 0.02 * lado || peor < 1) continue; // demasiado curvada para ser una recta, o ya recta
-    lineas++; maximo = Math.max(maximo, peor);
-    for (let k = 0; k < pts.length; k += 4) muestras[o].push([pts[k][0], pts[k][1], desv[k]]);
+    // Perfil de la ondulación por tramos de 8 px a lo largo de la línea, para compararla con sus vecinas.
+    const perfil = new Map();
+    for (let k = 0; k < pts.length; k++) { const b = Math.round(pts[k][eje] / 8), v = perfil.get(b) || [0, 0]; v[0] += desv[k]; v[1]++; perfil.set(b, v); }
+    for (const [b, v] of perfil) perfil.set(b, v[0] / v[1]);
+    candidatas.push({ o, pts, desv, peor, perfil, c: base + pend * (pts[0][eje] + pts[pts.length - 1][eje]) / 2 });
+  }
+  // El papel curvado deforma toda la hoja de forma suave y común; el temblor de un trazo a mano, o dos líneas
+  // distintas enlazadas por error, no. Se ajusta un modelo suave único por dirección (polinomio: de grado 5 a lo largo
+  // de las líneas, lineal entre ellas), robusto frente a las líneas que no encajan, y se usa solo si endereza
+  // de verdad alguna línea sin torcer ninguna otra.
+  for (const o of ['v', 'h']) {
+    const lista = candidatas.filter((p) => p.o === o);
+    if (lista.length < 2) continue;
+    const eje = o === 'v' ? 1 : 0, cruz = 1 - eje, La = o === 'v' ? H : W, Lc = o === 'v' ? W : H;
+    const base = (p) => { const a = 2 * p[eje] / La - 1, c = 2 * p[cruz] / Lc - 1; const a2 = a * a, a3 = a2 * a, a4 = a3 * a, a5 = a4 * a; return [1, a, a2, a3, a4, a5, c, c * a, c * a2, c * a3, c * a4, c * a5]; };
+    const ms = []; // [funciones, desviación, línea]
+    lista.forEach((l, li) => { for (let k = 0; k < l.pts.length; k += 2) ms.push([base(l.pts[k]), l.desv[k], li]); });
+    const K = 12; let coef = new Float64Array(K), pesos = ms.map(() => 1);
+    const rectaPropia = lista.map(() => [0, 0]); // por línea: d ≈ modelo + p0 + p1·a
+    const aDe = (f) => f[1];
+    for (let it = 0; it < 8; it++) {
+      const A = Array.from({ length: K }, () => new Float64Array(K + 1));
+      ms.forEach(([f, d0, li], j) => { const w = pesos[j], d = d0 - rectaPropia[li][0] - rectaPropia[li][1] * aDe(f); for (let r = 0; r < K; r++) { for (let c = 0; c < K; c++) A[r][c] += w * f[r] * f[c]; A[r][K] += w * f[r] * d; } });
+      for (let r = 0; r < K; r++) A[r][r] += 1e-3 * ms.length; // un poco de regularización
+      for (let c = 0; c < K; c++) { let m = c; for (let r = c + 1; r < K; r++) if (Math.abs(A[r][c]) > Math.abs(A[m][c])) m = r; [A[c], A[m]] = [A[m], A[c]];
+        for (let r = 0; r < K; r++) if (r !== c) { const q = A[r][c] / A[c][c]; for (let k = c; k <= K; k++) A[r][k] -= q * A[c][k]; } }
+      coef = Float64Array.from({ length: K }, (_, r) => A[r][K] / A[r][r]);
+      // Recta propia de cada línea con lo que el modelo no explica.
+      lista.forEach((l, li) => {
+        let n = 0, sa = 0, sd = 0, saa = 0, sad = 0;
+        ms.forEach(([f, d], j) => { if (j >= 0 && ms[j][2] === li) { const a = aDe(f), e = d - f.reduce((t, v, r) => t + v * coef[r], 0); n++; sa += a; sd += e; saa += a * a; sad += a * e; } });
+        const den = n * saa - sa * sa, p1 = den ? (n * sad - sa * sd) / den : 0; rectaPropia[li] = [(sd - p1 * sa) / n, p1];
+      });
+      // Pesos de Tukey: una línea que no sigue al resto pesa cada vez menos.
+      const res = ms.map(([f, d, li]) => d - rectaPropia[li][0] - rectaPropia[li][1] * aDe(f) - f.reduce((t, v, r) => t + v * coef[r], 0)), esc = Math.max(1.5, 1.5 * [...res.map(Math.abs)].sort((a, b) => a - b)[res.length >> 1]);
+      pesos = res.map((e) => { const u = e / (4.685 * esc); return Math.abs(u) < 1 ? (1 - u * u) ** 2 : 0; });
+    }
+    const modelo = (p) => base(p).reduce((t, v, r) => t + v * coef[r], 0);
+    let mejoradas = 0, empeora = false;
+    const usadas = lista.filter((l, li) => {
+      let antes = 0, despues = 0;
+      for (let k = 0; k < l.pts.length; k++) { const a = 2 * l.pts[k][eje] / La - 1; antes += l.desv[k] ** 2; despues += (l.desv[k] - modelo(l.pts[k]) - rectaPropia[li][0] - rectaPropia[li][1] * a) ** 2; }
+      const n = l.pts.length, bien = despues < 0.5 * antes && antes / n > 4;
+      if (bien) mejoradas++;
+      if (despues / n > antes / n + Math.max(2, 0.25 * antes / n)) empeora = true;
+      return bien;
+    });
+    if (!mejoradas || empeora) continue;
+    for (const l of usadas) { lineas++; maximo = Math.max(maximo, l.peor); }
+    // Muestras del modelo (no de cada línea) en una rejilla que cubre la zona de las líneas usadas.
+    const c0 = Math.min(...usadas.map((l) => l.c)), c1 = Math.max(...usadas.map((l) => l.c));
+    for (let a = 0; a <= La; a += 16) for (let c = Math.max(0, c0 - 0.1 * Lc); c <= Math.min(Lc, c1 + 0.1 * Lc); c += 16) {
+      const p = o === 'v' ? [c, a] : [a, c];
+      muestras[o].push([p[0], p[1], modelo(p)]);
+    }
   }
   if (!lineas) return { canvas, lineas: 0, maximo: 0 };
   // Campo de desplazamiento suave en una rejilla (media ponderada gaussiana, con tendencia a 0 lejos de las líneas).
@@ -595,7 +678,8 @@ function enderezarLineas(canvas) {
     return g;
   };
   // Las líneas verticales dan el desplazamiento en X: varía rápido a lo largo de Y y despacio de una línea a otra.
-  const DX = campo(muestras.v, 0.07 * W, 0.03 * H), DY = campo(muestras.h, 0.03 * W, 0.07 * H);
+  // De una línea a otra el campo cambia en poca distancia: la ondulación de un trazo no se contagia a muros lejanos.
+  const DX = campo(muestras.v, 0.025 * W, 0.03 * H), DY = campo(muestras.h, 0.03 * W, 0.025 * H);
   const valor = (g, x, y) => {
     const fx = x / celda, fy = y / celda, i = Math.min(gw - 2, Math.floor(fx)), j = Math.min(gh - 2, Math.floor(fy)), u = fx - i, v = fy - j;
     return (g[j * gw + i] * (1 - u) + g[j * gw + i + 1] * u) * (1 - v) + (g[(j + 1) * gw + i] * (1 - u) + g[(j + 1) * gw + i + 1] * u) * v;
