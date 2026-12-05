@@ -430,6 +430,169 @@ function longitud(pts) { let s = 0; for (let k = 1; k < pts.length; k++) s += Ma
 
 // ---------------------------------------------------------------- reconocimiento
 // opciones: { muros: 'grueso' | 'dobles', unidadesPorPx?, unidad: 'm'|'cm'|'mm' }
+// ---------------------------------------------------------------- muros rayados (planos a lápiz)
+// Muros dibujados como banda: dos líneas paralelas con rayado, punteado o relleno entre medias, una sola línea
+// con el rayado a un lado (muro exterior), o un trazo macizo ancho. Se buscan primero las líneas largas
+// horizontales y verticales (tramos de tinta largos en filas o columnas: el rayado oblicuo y los textos no los
+// forman) y después, a lo largo de cada línea, si hay muro: otra línea paralela cerca con algo dentro, rayado a un
+// lado o trazo macizo. Devuelve tramos { o, c, t, a, b } como los demás detectores.
+function murosRayados(tinta, W, H) {
+  const lado = Math.max(W, H);
+  const tMin = Math.max(6, Math.round(0.004 * lado)), tMax = Math.max(tMin + 4, Math.round(0.02 * lado));
+  const largoMin = Math.max(20, Math.round(0.02 * lado));
+  const res = [];
+  for (const horizontal of [true, false]) {
+    // Se trabaja siempre «en horizontal»: para las verticales se traspone la imagen.
+    const w = horizontal ? W : H, h = horizontal ? H : W;
+    const t = new Uint8Array(w * h);
+    if (horizontal) t.set(tinta); else for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) t[x * w + y] = tinta[y * W + x];
+    // 1. Tramos largos de tinta por filas (con huecos de hasta 3 px): las líneas del dibujo. Se mira cada fila junto
+    // con sus vecinas, para que una línea algo inclinada u ondulada no se parta al cambiar de fila.
+    const run = new Uint8Array(w * h);
+    const enFila = (y, x) => t[y * w + x] || (y > 0 && t[(y - 1) * w + x]) || (y < h - 1 && t[(y + 1) * w + x]);
+    for (let y = 0; y < h; y++) {
+      let x = 0;
+      while (x < w) {
+        if (!enFila(y, x)) { x++; continue; }
+        let e = x, k = x + 1, hueco = 0;
+        while (k < w) { if (enFila(y, k)) { e = k; hueco = 0; } else if (++hueco > 3) break; k++; }
+        if (e - x + 1 >= largoMin) for (let q = x; q <= e; q++) if (t[y * w + q]) run[y * w + q] = 1;
+        x = e + 1;
+      }
+    }
+    // El resto de la tinta (rayado, punteado, textos, arcos): lo que no es una línea larga en ninguna dirección.
+    const largaOtra = new Uint8Array(w * h);
+    const enCol = (y, x) => t[y * w + x] || (x > 0 && t[y * w + x - 1]) || (x < w - 1 && t[y * w + x + 1]);
+    for (let x = 0; x < w; x++) {
+      let y = 0;
+      while (y < h) {
+        if (!enCol(y, x)) { y++; continue; }
+        let e = y, k = y + 1, hueco = 0;
+        while (k < h) { if (enCol(k, x)) { e = k; hueco = 0; } else if (++hueco > 3) break; k++; }
+        if (e - y + 1 >= largoMin) for (let q = y; q <= e; q++) if (t[q * w + x]) largaOtra[q * w + x] = 1;
+        y = e + 1;
+      }
+    }
+    // Rayado: cada raya es un trazo fino, recto y oblicuo (alargado, a 20-70°). Las letras de un rótulo o de una
+    // cota junto al muro son formas compactas y no cuentan.
+    const suelta = new Uint8Array(w * h);
+    for (let i = 0; i < w * h; i++) suelta[i] = t[i] && !run[i] && !largaOtra[i] ? 1 : 0;
+    const pegada = new Uint8Array(w * h), visto = new Uint8Array(w * h), altura = new Uint16Array(w * h), idRaya = new Int32Array(w * h);
+    for (let i0 = 0; i0 < w * h; i0++) {
+      if (!suelta[i0] || visto[i0]) continue;
+      const pila = [i0], comp = []; visto[i0] = 1;
+      let sx = 0, sy = 0, sxx = 0, syy = 0, sxy = 0, yMin = h, yMax = 0;
+      while (pila.length) {
+        const i = pila.pop(), x = i % w, y = (i - x) / w; comp.push(i);
+        sx += x; sy += y; sxx += x * x; syy += y * y; sxy += x * y; if (y < yMin) yMin = y; if (y > yMax) yMax = y;
+        for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+          const X = x + dx, Y = y + dy; if (X < 0 || Y < 0 || X >= w || Y >= h) continue;
+          const j = Y * w + X;
+          if (suelta[j] && !visto[j]) { visto[j] = 1; pila.push(j); }
+        }
+      }
+      const n = comp.length;
+      if (n < 8) continue;
+      const mx = sx / n, my = sy / n, cxx = sxx / n - mx * mx, cyy = syy / n - my * my, cxy = sxy / n - mx * my;
+      const tr = cxx + cyy, det = cxx * cyy - cxy * cxy, d = Math.sqrt(Math.max(0, tr * tr / 4 - det));
+      const l1 = tr / 2 + d, l2 = Math.max(0.25, tr / 2 - d);
+      const ang = Math.abs(Math.atan2(2 * cxy, cxx - cyy) / 2) * 180 / Math.PI; // 0 = horizontal, 90 = vertical
+      if (l1 / l2 >= 12 && ang >= 20 && ang <= 70) for (const i of comp) { pegada[i] = 1; altura[i] = yMax - yMin + 1; idRaya[i] = i0 + 1; }
+    }
+    const resto = (x, y) => x >= 0 && y >= 0 && x < w && y < h && pegada[y * w + x] === 1;
+    if (horizontal) res.rayado = pegada;
+    const hayTinta = (x, y) => x >= 0 && y >= 0 && x < w && y < h && t[y * w + x];
+    const lineas = bandas(run, w, h, true, largoMin, 3).filter((l) => l.b - l.a >= largoMin).sort((p, q) => p.a - q.a);
+    // El trazo a lápiz tiembla y se corta: los trozos de una misma línea (alineados y casi seguidos) se unen.
+    for (let cambio = true; cambio;) {
+      cambio = false;
+      for (let i = 0; i < lineas.length && !cambio; i++) for (let j = 0; j < lineas.length && !cambio; j++) {
+        const p = lineas[i], q = lineas[j];
+        if (i === j || q.a < p.a || Math.abs(p.c - q.c) > Math.max(3, 0.6 * Math.max(p.t, q.t)) || q.a - p.b > Math.max(12, 0.015 * lado)) continue;
+        const lp = p.b - p.a, lq = q.b - q.a;
+        lineas[i] = { ...p, c: (p.c * lp + q.c * lq) / (lp + lq), t: Math.max(p.t, q.t), b: Math.max(p.b, q.b) };
+        lineas.splice(j, 1); cambio = true;
+      }
+    }
+    const cand = []; // [c, t, a, b] en coordenadas de la imagen traspuesta si hace falta
+    const tramos = (x0, x1, presente, ventana, umbral) => {
+      // Recorre [x0, x1) y devuelve los trozos donde la presencia media en una ventana supera el umbral.
+      const n = x1 - x0, p = new Float32Array(n + 1);
+      for (let i = 0; i < n; i++) p[i + 1] = p[i] + (presente(x0 + i) ? 1 : 0);
+      const out = []; let ini = -1;
+      for (let i = 0; i <= n; i++) {
+        const a = Math.max(0, i - ventana), b = Math.min(n, i + ventana), ok = i < n && (p[b] - p[a]) / (b - a) >= umbral;
+        if (ok && ini < 0) ini = i; else if (!ok && ini >= 0) { out.push([x0 + ini, x0 + i]); ini = -1; }
+      }
+      return out;
+    };
+    // 2. Trazo macizo ancho: una «línea» que ya tiene el grosor de un muro.
+    // (largo de verdad: una letra o un número escritos con fuerza también son trazos gruesos, pero cortos)
+    for (const l of lineas) if (l.t >= tMin && l.t <= tMax && l.b - l.a >= Math.max(2 * largoMin, 4 * l.t)) cand.push([l.c, l.t, l.a, l.b, 'macizo']);
+    const finas = lineas.filter((l) => l.t < tMin);
+    for (const l of lineas) (res.depuracion || (res.depuracion = [])).push({ o: horizontal ? 'h' : 'v', c: l.c, t: Math.max(2, l.t), a: l.a, b: l.b });
+    // 3. Dos líneas paralelas a distancia de muro con algo dentro (rayado, punteado, cruces…).
+    for (const l of finas) for (const m of finas) {
+      if (m.c <= l.c) continue;
+      const arriba = l.c - l.t / 2, abajo = m.c + m.t / 2, T = abajo - arriba;
+      if (T < tMin || T > tMax) continue;
+      const a = Math.max(l.a, m.a), b = Math.min(l.b, m.b);
+      if (b - a < Math.max(largoMin, 3 * T)) continue;
+      const y0 = Math.ceil(l.c + l.t / 2 + 1), y1 = Math.floor(m.c - m.t / 2 - 1);
+      // (una línea entre las dos caras, como una repisa o las cruces de un patinillo, es detalle del propio muro)
+      const dentro = (x) => { for (let y = y0; y <= y1; y++) if (hayTinta(x, y)) return true; return false; };
+      // Basta un rayado escaso (unas pocas rayas a lo largo del muro).
+      for (const [p, q] of tramos(Math.round(a), Math.round(b), dentro, Math.round(3 * T), 0.05)) if (q - p >= Math.max(largoMin, 2.5 * T)) cand.push([(arriba + abajo) / 2, T, p, q, 'doble']);
+    }
+    // 4. Una línea con rayado a un lado (muro exterior dibujado así): el rayado llega hasta la otra cara.
+    for (const l of finas) {
+      for (const s of [-1, 1]) {
+        const ini = Math.round(l.c + s * (l.t / 2 + 1));
+        // Profundidad del rayado: filas sucesivas con bastante tinta suelta a lo largo de la línea.
+        // Se mide solo en las columnas con algo de rayado: una línea puede seguir por delante de ventanas sin rayar.
+        const cols = [];
+        for (let x = Math.round(l.a); x < l.b; x += 2) { for (let k = 1; k <= tMax; k++) if (resto(x, ini + s * k)) { cols.push(x); break; } }
+        if (cols.length < 0.1 * (l.b - l.a) / 2) continue;
+        let K = 0, seguidas = 0;
+        for (let k = 1; k <= tMax; k++) {
+          let si = 0;
+          for (const x of cols) if (resto(x, ini + s * k)) si++;
+          if (si / cols.length >= 0.07) { K = k; seguidas = 0; } else if (++seguidas > 2) break;
+        }
+        if (K < tMin) continue;
+        // Una raya del rayado cruza casi todo el grosor del muro; una letra suelta junto a la línea, no.
+        const raya = (x) => { for (let k = 1; k <= K; k++) { const y = ini + s * k; if (resto(x, y) && altura[y * w + x] >= 0.6 * K) return true; } return false; };
+        for (const [p, q] of tramos(Math.round(l.a), Math.round(l.b), raya, Math.round(2 * K), 0.15)) {
+          if (q - p < Math.max(largoMin, 2.5 * K)) continue;
+          // Un rayado son varias rayas seguidas; una sola (un «1», una flecha) no hace muro.
+          const ids = new Set();
+          for (let x = p; x < q; x++) for (let k = 1; k <= K; k++) { const y = ini + s * k; if (resto(x, y) && altura[y * w + x] >= 0.6 * K) ids.add(idRaya[y * w + x]); }
+          if (ids.size < 3) continue;
+          l.conRayado = true;
+          const c0 = l.c - s * l.t / 2, c1 = ini + s * K;
+          cand.push([(c0 + c1) / 2, Math.abs(c1 - c0), p, q, 'rayado']);
+        }
+      }
+    }
+    // 5. Una línea sola muy larga, sin banda, también es un muro (fachada o medianera dibujada con una línea).
+    for (const l of finas) if (l.b - l.a >= 0.2 * lado && !l.conRayado && !cand.some((k) => Math.abs(k[0] - l.c) < k[1] && Math.min(k[3], l.b) - Math.max(k[2], l.a) > 0.5 * (l.b - l.a)))
+      cand.push([l.c, tMin, l.a, l.b, 'linea']);
+    // 6. Los candidatos que se pisan (la misma banda vista desde sus dos líneas) se funden.
+    cand.sort((p, q) => p[2] - q[2]);
+    const hechos = [];
+    for (const [c, T, a, b, tipo] of cand) {
+      const igual = hechos.find((m) => Math.abs(m.c - c) < 0.5 * Math.max(m.t, T) && Math.min(m.b, b) - Math.max(m.a, a) > -T);
+      if (igual) {
+        const lo = Math.min(igual.c - igual.t / 2, c - T / 2), hi = Math.max(igual.c + igual.t / 2, c + T / 2);
+        if (hi - lo <= tMax * 1.2) { igual.c = (lo + hi) / 2; igual.t = hi - lo; }
+        igual.a = Math.min(igual.a, a); igual.b = Math.max(igual.b, b); igual.tipos.add(tipo);
+      } else hechos.push({ c, t: T, a, b, tipos: new Set([tipo]) });
+    }
+    for (const m of hechos) res.push({ o: horizontal ? 'h' : 'v', c: m.c, t: m.t, a: m.a, b: m.b, tipo: [...m.tipos].join('+') });
+  }
+  return res;
+}
+
 function reconocer(png, opciones = {}) { return reconocerMascara(leerPng(png), opciones); }
 
 // imagen: { W, H, tinta } con tinta[i] = 1 donde hay trazo.
@@ -514,7 +677,8 @@ function reconocerMascara(imagen, opciones = {}) {
     avisos.push('No se distinguen bien los muros del resto del dibujo. Repasa los muros con un trazo más grueso que el resto.');
   }
   let grueso = Math.max(2, g.grueso);
-  const modoLineas = opciones.muros === 'lineas';
+  // Los muros rayados (plano a lápiz) se tratan como el modo de líneas: muros finos con grosor propio.
+  const modoRayados = opciones.muros === 'rayados', modoLineas = opciones.muros === 'lineas' || modoRayados;
   // Muros: lo que sobrevive a una apertura del tamaño del umbral de grosor.
   const radio = Math.max(1, g.umbral / 2);
   const nucleo = new Uint8Array(N);
@@ -621,7 +785,7 @@ function reconocerMascara(imagen, opciones = {}) {
     for (const m of murosDeLineas(fina).muros) if (m.t < 0.9 * grueso && !solapaGrueso(m)) muros.push({ ...m, delgado: true });
   }
   if (modoLineas) {
-    const r = murosDeLineas();
+    const r = modoRayados ? (() => { const mr = murosRayados(tinta, W, H).filter((m) => { const b = 0.015 * lado; const [x, y] = m.o === 'h' ? [(m.a + m.b) / 2, m.c] : [m.c, (m.a + m.b) / 2]; return x > b && y > b && x < W - b && y < H - b; }); return { muros: mr, grueso: Math.max(2, (mediana(mr.map((m) => m.t)) || 2 * grueso) / 2) }; })() : murosDeLineas();
     muros = r.muros; grueso = r.grueso; avisos.length = 0; masa.fill(0);
     // Trozos alineados de un mismo muro, del mismo grosor y separados menos que su grosor (la línea interior
     // partida por un baño o un armario), son un único muro. Una puerta o una ventana deja un hueco mayor.
@@ -668,6 +832,10 @@ function reconocerMascara(imagen, opciones = {}) {
   if (marcas && marcas.muro) for (const m of murosMarcados(marcas.muro)) muros.push(m);
   muros = regularizarMuros(muros, grueso);
   for (const m of muros) if (m.forzado) m.suelto = false;
+  // Un muro rayado es grueso respecto a su largo: basta con que mida cinco veces su grosor.
+  // Y el rayado es prueba segura de muro: un tramo rayado se conserva aunque quede aislado.
+  const rayadoSeguro = (m) => modoRayados && /rayado/.test(m.tipo || '');
+  if (modoRayados) for (const m of muros) if (m.b - m.a >= 5 * m.t || (rayadoSeguro(m) && m.b - m.a >= 2 * m.t)) m.suelto = false;
   // Un trozo corto y suelto se conserva si una ventana lo une a otro muro en el mismo eje (fachadas con
   // ventanas seguidas); si no, suele ser un poste, una letra gruesa o un borde, y se descarta.
   const ppm0 = opciones.pxPorMetro;
@@ -695,7 +863,7 @@ function reconocerMascara(imagen, opciones = {}) {
     const total = new Map();
     muros.forEach((m, i) => total.set(raiz(i), (total.get(raiz(i)) || 0) + (m.b - m.a)));
     const mayor = Math.max(...total.values());
-    muros = muros.filter((m, i) => m.forzado || (!modoLineas && !m.delgado) || total.get(raiz(i)) >= 0.2 * mayor || m.b - m.a >= 0.15 * lado);
+    muros = muros.filter((m, i) => m.forzado || rayadoSeguro(m) || (!modoLineas && !m.delgado) || total.get(raiz(i)) >= 0.2 * mayor || m.b - m.a >= 0.15 * lado);
   }
 
   // Muros a dos líneas: un tramo con una línea en el centro del muro es una ventana.
@@ -1205,7 +1373,7 @@ function calcar(imagen) {
     principal: null, puntosRelleno: [], avisos: [], resumen: { muros: 0, puertas: 0, ventanas: 0, huecos: 0, pilares: 0, lineas: lineas.length } };
 }
 
-const API = { reconocer, reconocerMascara, calcar, mascaraDeTrazos, esqueleto, trazosEsqueleto, rectMuro, dxfR12, imagenControl, leerPng };
+const API = { reconocer, reconocerMascara, calcar, mascaraDeTrazos, esqueleto, trazosEsqueleto, rectMuro, dxfR12, imagenControl, leerPng, murosRayados };
 if (typeof module !== 'undefined' && module.exports) module.exports = API;
 else self.Reconocer = API;
 })();

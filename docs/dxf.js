@@ -12,7 +12,7 @@ const CAPAS = [
   ['COTAS', 3], ['TEXTO-A-MANO', 2], ['DETALLES', 8], ['REVISAR', 1], ['DIBUJO', 7],
 ];
 
-// opciones: { tipo: 'plano'|'calco', muros: 'grueso'|'dobles', unidad: 'm'|'cm'|'mm', referencia?: {p1, p2, real} }
+// opciones: { tipo: 'plano'|'calco', muros: 'grueso'|'dobles'|'lineas'|'rayados', unidad: 'm'|'cm'|'mm', referencia?: {p1, p2, real} }
 function convertirPlano(imagen, opciones) {
   const unidad = MM_POR_UNIDAD[opciones.unidad] ? opciones.unidad : 'm';
   const metrosPorUnidad = MM_POR_UNIDAD[unidad] / 1000;
@@ -27,6 +27,16 @@ function convertirPlano(imagen, opciones) {
     if ((op.muros || 'grueso') === 'grueso' && (fino || m.avisos.some((t) => t.startsWith('No se distinguen')))) {
       m = R.reconocerMascara(img, { ...op, muros: 'lineas' });
       m.avisos = ['Todas las líneas son finas: se ha reconocido como plano impreso, con los muros a dos líneas.', ...m.avisos];
+    }
+    // Plano a lápiz con los muros rayados (dos líneas con rayado oblicuo, o una línea con el rayado a un lado):
+    // si hay bastante muro rayado, se reconoce así.
+    if ((op.muros || 'grueso') === 'grueso' || op.muros === 'lineas') {
+      const r = R.reconocerMascara(img, { ...op, muros: 'rayados' });
+      const largoRayado = r.muros.filter((x) => /rayado/.test(x.tipo || '')).reduce((t, x) => t + (x.b - x.a), 0);
+      if (largoRayado >= 0.4 * Math.max(img.W, img.H)) {
+        r.avisos = ['Muros rayados a lápiz: se han reconocido las bandas rayadas y las dos líneas de cada muro.', ...r.avisos];
+        m = r;
+      }
     }
     return m;
   };
